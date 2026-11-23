@@ -85,7 +85,7 @@ class MPCSim:
             label="reference track",
         )
         if self.mpc.track_half_width > 0.0:
-            inner = max(self.mpc.track_half_width - self.mpc._vehicle_buffer, 0.0)
+            inner = self.mpc.track_inner
             normal_x = -np.sin(self.path[2, :])
             normal_y = np.cos(self.path[2, :])
             self.ax_main.plot(
@@ -152,6 +152,15 @@ class MPCSim:
             label="mpc opt trajectory",
         )
         self.mpc_line.set_visible(False)
+
+        # Per-step corridor the MPC must stay in (narrows next to obstacles)
+        (self.corridor_lower_line,) = self.ax_main.plot(
+            [], [], c="tab:purple", ls="--", lw=1, label="mpc corridor"
+        )
+        (self.corridor_upper_line,) = self.ax_main.plot(
+            [], [], c="tab:purple", ls="--", lw=1
+        )
+        self.corridor: list[npt.NDArray[np.float64]] | None = None
 
         self.car_line: plt.Line2D | None = None
 
@@ -266,6 +275,7 @@ class MPCSim:
                 self.optimized_trajectory = (
                     ego_to_global(self.state, x_mpc) if x_mpc is not None else None
                 )
+                self.corridor = self.corridor_to_global(target)
                 self.state = self.predict_next_state(
                     self.state, [self.control[0], self.control[1]], self.mpc.dt
                 )
@@ -280,6 +290,16 @@ class MPCSim:
                 self.plot_sim()
         except KeyboardInterrupt:
             print("\nInterrupted by user (CTRL-C). Exiting...")
+
+    def corridor_to_global(
+        self, target: npt.NDArray[np.float64]
+    ) -> list[npt.NDArray[np.float64]]:
+        # Offset each (ego frame) reference point along its normal by the bound
+        normal = np.vstack((-np.sin(target[3, :]), np.cos(target[3, :])))
+        return [
+            ego_to_global(self.state, target[:2, :] + bound * normal)
+            for bound in self.mpc.lateral_bounds
+        ]
 
     def predict_next_state(
         self,
@@ -315,6 +335,11 @@ class MPCSim:
             self.mpc_line.set_visible(True)
         else:
             self.mpc_line.set_visible(False)
+
+        if self.corridor is not None:
+            lower, upper = self.corridor
+            self.corridor_lower_line.set_data(lower[0, :], lower[1, :])
+            self.corridor_upper_line.set_data(upper[0, :], upper[1, :])
 
         if self.car_line is not None:
             self.car_line.remove()

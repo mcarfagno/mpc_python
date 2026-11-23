@@ -482,10 +482,9 @@ def main() -> None:
                 viewer.user_scn.ngeom = 0
                 draw_path(viewer, path)
                 if mpc.track_half_width > 0.0:
-                    inner = max(mpc.track_half_width - mpc._vehicle_buffer, 0.0)
                     bound = np.array([0.45, 0.45, 0.45, 1.0], dtype=np.float32)
-                    draw_path(viewer, path, inner, bound)
-                    draw_path(viewer, path, -inner, bound)
+                    draw_path(viewer, path, mpc.track_inner, bound)
+                    draw_path(viewer, path, -mpc.track_inner, bound)
                 if path_obstacles:
                     draw_obstacle(viewer, dynamic_obstacle_list)
                     draw_sensor_fov(
