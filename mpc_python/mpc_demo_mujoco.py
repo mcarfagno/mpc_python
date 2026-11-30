@@ -100,7 +100,7 @@ def controller_loop(
         # so we the optimization problem is a bit easier and we save some solver time
         # Get reference trajectory
         target = get_ref_trajectory(
-            pred_state, path, target_speed, mpc.control_horizon * mpc.dt, mpc.dt
+            pred_state, path, target_speed, mpc.horizon * mpc.dt, mpc.dt
         )
         pred_ego_state = [0.0, 0.0, pred_state[2], 0.0]
 
@@ -347,10 +347,14 @@ def main() -> None:
     dynamic_obstacle_list = update_path_obstacles(path_obstacles, path, 0.0)
     mpc = MPC(
         "config/mpc.yaml",
-        # overriedes the default yaml
-        horizon_time=4.0,
-        state_cost=[1.0, 50.0, 10.0, 20.0],
-        final_state_cost=[1.0, 50.0, 10.0, 20.0],
+        # overrides the default yaml
+        overrides={
+            "prediction": {"horizon_time": 4.0},
+            "weights": {
+                "state_cost": [1.0, 50.0, 10.0, 20.0],
+                "final_state_cost": [1.0, 50.0, 10.0, 20.0],
+            },
+        },
     )
 
     steer_jnt = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, "buddy_steering_wheel")

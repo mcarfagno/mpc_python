@@ -8,33 +8,42 @@ import numpy.typing as npt
 import yaml
 
 
+def _deep_merge(base: dict, overrides: dict) -> dict:
+    merged = dict(base)
+    for key, value in overrides.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = value
+    return merged
+
+
 class MPC:
     def __init__(
         self,
         config: str | pathlib.Path | dict,
-        horizon_time: float | None = None,
-        timestep: float | None = None,
-        state_cost: list[float] | None = None,
-        final_state_cost: list[float] | None = None,
-        input_cost: list[float] | None = None,
-        input_rate_cost: list[float] | None = None,
-        slack_penalty: float | None = None,
+        overrides: dict | None = None,
     ) -> None:
+        """
+        Args:
+            config: Path to a YAML file (relative to the package) or a raw dict.
+            overrides: Values merged into the `controller` section, e.g.
+                {"prediction": {"horizon_time": 4.0}, "weights": {"state_cost": [...]}}
+        """
         if isinstance(config, (str, pathlib.Path)):
-            # resolve path
             path = pathlib.Path(config)
             if not path.is_absolute():
                 path = pathlib.Path(__file__).parent.parent / config
             with open(path) as f:
                 config_data = yaml.safe_load(f)
         else:
-            # raw dict
             config_data = config
 
         vehicle_config = config_data["model"]["vehicle"]
-        obstacle_config = config_data["controller"]["obstacle"]
-        prediction_config = config_data["controller"]["prediction"]
-        weights_config = config_data["controller"]["weights"]
+        controller_config = _deep_merge(config_data["controller"], overrides or {})
+        prediction_config = controller_config["prediction"]
+        weights_config = controller_config["weights"]
+        obstacle_config = controller_config["obstacle"]
 
         self._state_dim: int = 4
         self._control_dim: int = 2
@@ -47,72 +56,35 @@ class MPC:
         self.max_steer: float = vehicle_config["max_steer"]
         self.max_d_steer: float = vehicle_config["max_d_steer"]
 
-        self.dt: float = (
-            timestep if timestep is not None else prediction_config["timestep"]
-        )
-        horizon = (
-            horizon_time
-            if horizon_time is not None
-            else prediction_config["horizon_time"]
-        )
-        self.control_horizon: int = int(horizon / self.dt)
+        self.dt: float = prediction_config["timestep"]
+        # N, the number of prediction steps. Textbooks separate the prediction horizon
+        # from the control horizon; here they are equal: one control per prediction step.
+        self.horizon: int = int(prediction_config["horizon_time"] / self.dt)
 
-        state_cost_weights = (
-            state_cost if state_cost is not None else weights_config["state_cost"]
-        )
-        terminal_cost_weights = (
-            final_state_cost
-            if final_state_cost is not None
-            else weights_config["final_state_cost"]
-        )
-        input_cost_weights = (
-            input_cost if input_cost is not None else weights_config["input_cost"]
-        )
-        input_rate_cost_weights = (
-            input_rate_cost
-            if input_rate_cost is not None
-            else weights_config["input_rate_cost"]
-        )
+        expected_sizes = {
+            "state_cost": self._state_dim,
+            "final_state_cost": self._state_dim,
+            "input_cost": self._control_dim,
+            "input_rate_cost": self._control_dim,
+        }
+        for name, size in expected_sizes.items():
+            if len(weights_config[name]) != size:
+                raise ValueError(f"weights.{name} should have {size} elements")
 
-        if len(state_cost_weights) != self._state_dim:
-            raise ValueError(
-                f"State Error cost matrix should be of size {self._state_dim}"
-            )
-        if len(terminal_cost_weights) != self._state_dim:
-            raise ValueError(
-                f"End State Error cost matrix should be of size {self._state_dim}"
-            )
-        if len(input_cost_weights) != self._control_dim:
-            raise ValueError(
-                f"Control Effort cost matrix should be of size {self._control_dim}"
-            )
-        if len(input_rate_cost_weights) != self._control_dim:
-            raise ValueError(
-                "Control Effort Difference cost matrix should be of size "
-                f"{self._control_dim}"
-            )
+        # NOTE: sum_squares(Q^½ e) = e^T Q e, the same cost as quad_form(e, Q).
+        # We use sum_squares because e contains parameter * variable products:
+        # CVXPY's DPP rules accept sum_squares of such an expression, but not quad_form.
+        # np.sqrt(np.diag(w)) is a valid Q^½ only because the weights are diagonal and >= 0.
+        self.q_matrix = np.sqrt(np.diag(weights_config["state_cost"]))
+        self.qf_matrix = np.sqrt(np.diag(weights_config["final_state_cost"]))
+        self.r_matrix = np.sqrt(np.diag(weights_config["input_cost"]))
+        self.rr_matrix = np.sqrt(np.diag(weights_config["input_rate_cost"]))
 
-        # NOTE: we use sum_squares wich is not the same as a quad_form(x,Q), this is for strict DDP compliance
-        # But to use sum_squares correctly, you need to pass it a matrix A such that A^T A = Q
-        # We can get away with sqrt because matrices are diagonal
-        self.q_matrix: npt.NDArray[np.float64] = np.sqrt(np.diag(state_cost_weights))
-        self.qf_matrix: npt.NDArray[np.float64] = np.sqrt(
-            np.diag(terminal_cost_weights)
+        self._slack_penalty: float = obstacle_config["slack_penalty"]
+        self._vehicle_buffer: float = (
+            self.width / 2.0 + obstacle_config["safety_margin"]
         )
-        self.r_matrix: npt.NDArray[np.float64] = np.sqrt(np.diag(input_cost_weights))
-        self.rr_matrix: npt.NDArray[np.float64] = np.sqrt(
-            np.diag(input_rate_cost_weights)
-        )
-
-        self._safety_margin: float = obstacle_config["safety_margin"]
-        self._slack_penalty: float = (
-            slack_penalty
-            if slack_penalty is not None
-            else obstacle_config["slack_penalty"]
-        )
-
-        self._vehicle_buffer: float = self.width / 2.0 + self._safety_margin
-        track_config = config_data["controller"].get("track", {})
+        track_config = controller_config.get("track", {})
         self.track_half_width: float = float(track_config.get("half_width") or 0.0)
         # How far the vehicle center may drift from the centerline and still
         # keep its body inside the lane. With no lane, use a far-away bound.
@@ -124,10 +96,10 @@ class MPC:
 
         # CVXPY vars
         self._states: opt.Variable = opt.Variable(
-            (self._state_dim, self.control_horizon + 1), name="states"
+            (self._state_dim, self.horizon + 1), name="states"
         )
         self._controls: opt.Variable = opt.Variable(
-            (self._control_dim, self.control_horizon), name="actions"
+            (self._control_dim, self.horizon), name="actions"
         )
 
         # CVXPY params (placeholder for run-time data)
@@ -138,30 +110,30 @@ class MPC:
 
         self._A_params: list[opt.Parameter] = [
             opt.Parameter((self._state_dim, self._state_dim), name=f"A_{k}")
-            for k in range(self.control_horizon)
+            for k in range(self.horizon)
         ]
         self._B_params: list[opt.Parameter] = [
             opt.Parameter((self._state_dim, self._control_dim), name=f"B_{k}")
-            for k in range(self.control_horizon)
+            for k in range(self.horizon)
         ]
         self._C_params: list[opt.Parameter] = [
             opt.Parameter(self._state_dim, name=f"C_{k}")
-            for k in range(self.control_horizon)
+            for k in range(self.horizon)
         ]
 
         # Reference params (DPP-compliant placeholders)
         # see https://www.cvxpy.org/tutorial/dpp/index.html
-        self._cos_reference = opt.Parameter(self.control_horizon + 1)
-        self._sin_reference = opt.Parameter(self.control_horizon + 1)
-        self._along_reference = opt.Parameter(self.control_horizon + 1)
-        self._cross_reference = opt.Parameter(self.control_horizon + 1)
-        self._velocity_reference = opt.Parameter(self.control_horizon + 1)
-        self._heading_reference = opt.Parameter(self.control_horizon + 1)
+        self._cos_reference = opt.Parameter(self.horizon + 1)
+        self._sin_reference = opt.Parameter(self.horizon + 1)
+        self._along_reference = opt.Parameter(self.horizon + 1)
+        self._cross_reference = opt.Parameter(self.horizon + 1)
+        self._velocity_reference = opt.Parameter(self.horizon + 1)
+        self._heading_reference = opt.Parameter(self.horizon + 1)
 
         # Corridor params: allowed cross-track error interval at each step.
         # Both the lane edges and the obstacles end up in these two vectors.
-        self._lateral_lower = opt.Parameter(self.control_horizon + 1, name="lat_lo")
-        self._lateral_upper = opt.Parameter(self.control_horizon + 1, name="lat_hi")
+        self._lateral_lower = opt.Parameter(self.horizon + 1, name="lat_lo")
+        self._lateral_upper = opt.Parameter(self.horizon + 1, name="lat_hi")
         self.lateral_bounds: npt.NDArray[np.float64] | None = None
 
         # In optimization, a "slack" variable is a mathematical fudge factor.
@@ -170,7 +142,7 @@ class MPC:
         # we dent the wall if the vehicle is physically forced into it.
         # This allows in practice to turn the constraint from hard(may cause failures) to soft
         self._corridor_slack: opt.Variable = opt.Variable(
-            self.control_horizon + 1, nonneg=True, name="corridor_slacks"
+            self.horizon + 1, nonneg=True, name="corridor_slacks"
         )
         self._previous_command: npt.NDArray[np.float64] | None = None
         self._previous_trajectory: npt.NDArray[np.float64] | None = None
@@ -185,6 +157,20 @@ class MPC:
     ) -> tuple[
         npt.NDArray[np.float64], npt.NDArray[np.float64], npt.NDArray[np.float64]
     ]:
+        """
+        Kinematic bicycle model, reference point at the rear axle (no tire slip):
+
+            x' = f(x, u) = [v cos(θ), v sin(θ), a, v tan(δ) / L]
+            with x = [x, y, v, θ], u = [a, δ]
+
+        First-order Taylor expansion around (x̄, ū), A = df/dx, B = df/du,
+        discretized with forward Euler:
+
+            x_{k+1} ≈ x_k + dt [ f(x̄, ū) + A (x_k - x̄) + B (u_k - ū) ]
+                    = A_lin x_k + B_lin u_k + C_lin
+
+            A_lin = I + dt A,  B_lin = dt B,  C_lin = dt (f(x̄, ū) - A x̄ - B ū)
+        """
         v = x_bar[2]
         theta = x_bar[3]
 
@@ -278,30 +264,40 @@ class MPC:
         cost = 0
         constraints = []
 
-        for k in range(self.control_horizon):
-            # Kinematics constrains
-            # Note each step uses the LTV matrix for that step
+        # initial state
+        constraints += [self._states[:, 0] == self._initial_state]
+
+        # Kinematics constrains
+        # Note each step uses the LTV matrix for that step
+        for k in range(self.horizon):
             constraints += [
                 self._states[:, k + 1]
                 == self._A_params[k] @ self._states[:, k]
                 + self._B_params[k] @ self._controls[:, k]
                 + self._C_params[k]
             ]
+
+        # Tracking cost. State 0 is the measured state (a constant), so start at k = 1.
+        for k in range(1, self.horizon):
             cost += opt.sum_squares(self.q_matrix @ self._tracking_error(k))
-
-            cost += opt.sum_squares(self.r_matrix @ self._controls[:, k])
-            if k == 0:
-                cost += opt.sum_squares(
-                    self.rr_matrix @ (self._controls[:, 0] - self._last_command)
-                )
-            else:
-                cost += opt.sum_squares(
-                    self.rr_matrix @ (self._controls[:, k] - self._controls[:, k - 1])
-                )
-
+        # Terminal cost. There is no terminal constraint/set, so this formulation has no
+        # formal stability guarantee; the terminal weight just helps in practice.
         cost += opt.sum_squares(
-            self.qf_matrix @ self._tracking_error(self.control_horizon)
+            self.qf_matrix @ self._tracking_error(self.horizon)
         )
+
+        # Control effort cost
+        cost += opt.sum_squares(self.r_matrix @ self._controls)
+
+        # Control rate: put the command applied last cycle in front of the plan,
+        # so the first step is penalized and limited exactly like all the others.
+        #   u_ext = [u_last, u_0, u_1, ..., u_{K-1}]   ->   du_k = u_k - u_{k-1}
+        u_ext = opt.hstack(
+            [opt.reshape(self._last_command, (self._control_dim, 1), order="F"),
+             self._controls]
+        )
+        du = opt.diff(u_ext, axis=1)
+        cost += opt.sum_squares(self.rr_matrix @ du)
 
         # Corridor constraint (lane edges AND obstacles):
         # obstacle avoidance |p - p_obs| > R is non-convex :(
@@ -320,7 +316,7 @@ class MPC:
         # Hard Constraint:  lower[k] <= e_k <= upper[k]
         # Soft Constraint:  lower[k] - slack[k] <= e_k <= upper[k] + slack[k]
         # The bounds are computed in solve(). Step 0 is the measured state, so we skip it.
-        for k in range(1, self.control_horizon + 1):
+        for k in range(1, self.horizon + 1):
             cross_track_error = self._cross_track_error(k)
             constraints += [
                 cross_track_error >= self._lateral_lower[k] - self._corridor_slack[k],
@@ -328,58 +324,93 @@ class MPC:
             ]
         cost += self._slack_penalty * opt.sum(self._corridor_slack)
 
-        # initial state
-        constraints += [self._states[:, 0] == self._initial_state]
-
         # state bounds
         constraints += [opt.abs(self._states[2, :]) <= self.max_speed]
 
         # actuation bounds
         constraints += [opt.abs(self._controls[0, :]) <= self.max_acc]
         constraints += [opt.abs(self._controls[1, :]) <= self.max_steer]
-        constraints += [
-            opt.abs(self._controls[0, 0] - self._last_command[0])
-            <= self.max_d_acc * self.dt
-        ]
-        constraints += [
-            opt.abs(self._controls[1, 0] - self._last_command[1])
-            <= self.max_d_steer * self.dt
-        ]
-        for k in range(1, self.control_horizon):
-            constraints += [
-                opt.abs(self._controls[0, k] - self._controls[0, k - 1])
-                <= self.max_d_acc * self.dt
-            ]
-            constraints += [
-                opt.abs(self._controls[1, k] - self._controls[1, k - 1])
-                <= self.max_d_steer * self.dt
-            ]
 
-        problem = opt.Problem(opt.Minimize(cost), constraints)
-        return problem
+        # actuation rate bounds
+        constraints += [opt.abs(du[0, :]) <= self.max_d_acc * self.dt]
+        constraints += [opt.abs(du[1, :]) <= self.max_d_steer * self.dt]
+
+        return opt.Problem(opt.Minimize(cost), constraints)
 
     def solve(
         self,
         initial_state: npt.NDArray[np.float64] | list[float],
         target: npt.NDArray[np.float64],
         verbose: bool = False,
-        max_iter: int = 3,
+        max_iter: int = 1,
         tolerance: float = 1e-2,
         obstacle: tuple[float, float, float, float, float] | None = None,
-    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+    ) -> tuple[npt.NDArray[np.float64] | None, npt.NDArray[np.float64]]:
+        """
+        Args:
+            initial_state: Measured state [x, y, v, heading].
+            target: Reference trajectory (4, K+1) with rows [x, y, v, heading].
+            verbose: Print solver output.
+            max_iter: Maximum number of linearize-and-solve iterations.
+            tolerance: Stop iterating when the trajectory changes less than this
+                (only matters when max_iter > 1).
+            obstacle: Closest obstacle [x, y, radius, vx, vy], or None.
+
+        Returns:
+            Optimal states (4, K+1), or None if the solver failed, and controls (2, K).
+        """
         assert len(initial_state) == self._state_dim
-        assert target.shape == (self._state_dim, self.control_horizon + 1)
+        assert target.shape == (self._state_dim, self.horizon + 1)
 
-        (
-            obstacle_x,
-            obstacle_y,
-            obstacle_radius,
-            obstacle_velocity_x,
-            obstacle_velocity_y,
-        ) = (
-            obstacle if obstacle is not None else (None, None, None, None, None)
-        )
+        self._set_reference(initial_state, target)
+        self._set_corridor(target, obstacle)
 
+        # Successive linearization (sequential convex programming):
+        # Linearizing the kinematics once around the current state assumes the vehicle
+        # behaves linearly for the whole horizon, which breaks down in sharp turns.
+        # Instead we guess the whole future trajectory, linearize around *each step*
+        # of that guess, solve, and repeat around the new solution until it stops changing.
+        # Note: convergence is not guaranteed, but it works well when the guess is good.
+        #
+        # RTI-style (Real-Time Iteration, Diehl et al.): the guess is last cycle's plan
+        # shifted by one step, already close to the new solution, so a single
+        # linearize-and-solve per control step is usually enough. Raise max_iter to compare.
+        x_guess, u_guess = self._initial_guess(initial_state, target)
+        for _ in range(max_iter):
+            self._set_linear_models(x_guess, u_guess)
+            # Clarabel is an interior-point solver: robust, but it can't warm start.
+            # First-order solvers like OSQP can warm start from the previous plan,
+            # which pays off in larger or embedded MPC problems. 
+            # I am using Clarabel as it is the default in cvxpy
+            self._problem.solve(
+                solver=opt.CLARABEL,
+                enforce_dpp=True,
+                verbose=verbose,
+                canon_backend=opt.SCIPY_CANON_BACKEND,
+                tol_gap_abs=1e-3,
+                tol_gap_rel=1e-3,
+                tol_feas=1e-3,
+            )
+            if self._states.value is None:
+                return self._emergency_brake(initial_state)
+
+            new_x = np.array(self._states.value)
+            new_u = np.array(self._controls.value)
+            converged = np.max(np.abs(new_x - x_guess)) < tolerance
+            x_guess, u_guess = new_x, new_u
+            if converged:
+                break
+
+        # Keep the plan: the next call uses it as its initial guess
+        self._previous_trajectory = x_guess
+        self._previous_command = u_guess
+        return np.copy(x_guess), np.copy(u_guess)
+
+    def _set_reference(
+        self,
+        initial_state: npt.NDArray[np.float64] | list[float],
+        target: npt.NDArray[np.float64],
+    ) -> None:
         self._initial_state.value = np.array(initial_state)
         self._last_command.value = (
             self._previous_command[:, 0]
@@ -387,40 +418,44 @@ class MPC:
             else np.zeros(self._control_dim)
         )
 
-        x_ref, y_ref = target[0, :], target[1, :]
-        v_ref, theta_ref = target[2, :], target[3, :]
-
-        # Pre-calculate scalar projections using NumPy vectors
+        x_ref, y_ref, v_ref, theta_ref = target
         cos_values = np.cos(theta_ref)
         sin_values = np.sin(theta_ref)
-        along_projections = cos_values * x_ref + sin_values * y_ref
-        cross_projections = -sin_values * x_ref + cos_values * y_ref
-
         self._cos_reference.value = cos_values
         self._sin_reference.value = sin_values
-        self._along_reference.value = along_projections
-        self._cross_reference.value = cross_projections
+        # reference parts of the along/cross-track errors (see _cross_track_error)
+        self._along_reference.value = cos_values * x_ref + sin_values * y_ref
+        self._cross_reference.value = -sin_values * x_ref + cos_values * y_ref
         self._velocity_reference.value = v_ref
         self._heading_reference.value = theta_ref
 
+    def _set_corridor(
+        self,
+        target: npt.NDArray[np.float64],
+        obstacle: tuple[float, float, float, float, float] | None,
+    ) -> None:
         # Corridor bounds on the cross-track error. They only depend on the
-        # reference and the obstacle, not on the linearization guess, so fill them once here.
+        # reference and the obstacle, not on the linearization guess, so fill them once per solve.
         # This is the same idea as track limits in MPCC (Liniger et al.) and the
         # lateral bounds in Apollo's piecewise-jerk path optimizer.
-        lower = np.full(self.control_horizon + 1, -self.track_inner)
-        upper = np.full(self.control_horizon + 1, self.track_inner)
+        lower = np.full(self.horizon + 1, -self.track_inner)
+        upper = np.full(self.horizon + 1, self.track_inner)
         if obstacle is not None:
+            x_ref, y_ref = target[0], target[1]
+            cos_values, sin_values = np.cos(target[3]), np.sin(target[3])
+            obstacle_x, obstacle_y, obstacle_radius, obstacle_vx, obstacle_vy = obstacle
             # Predict where the obstacle will be at each step of the horizon
-            t = np.arange(self.control_horizon + 1) * self.dt
-            obs_x = obstacle_x + obstacle_velocity_x * t
-            obs_y = obstacle_y + obstacle_velocity_y * t
+            t = np.arange(self.horizon + 1) * self.dt
+            obs_x = obstacle_x + obstacle_vx * t
+            obs_y = obstacle_y + obstacle_vy * t
             # Obstacle position in the path frame of each reference point,
             # s along the path and d to the side (same projection as the CTE)
             s_obs = cos_values * (obs_x - x_ref) + sin_values * (obs_y - y_ref)
             d_obs = -sin_values * (obs_x - x_ref) + cos_values * (obs_y - y_ref)
-            # The obstacle is treated as a box in the path frame: conservative but convex.
-            # The bound at step k assumes the vehicle is near reference point k;
-            # the clearance and the slack absorb small along-track lags.
+            # The obstacle is treated as a box in the path frame: approximate but convex.
+            # It assumes the vehicle stays near reference point k and that the path is
+            # nearly straight around the obstacle (path coordinates stretch on curves).
+            # The clearance margin and the slack absorb these errors.
             clearance = obstacle_radius + self._vehicle_buffer
             alongside = np.abs(s_obs) < clearance
             if alongside.any():
@@ -439,86 +474,50 @@ class MPC:
         self._lateral_upper.value = upper
         self.lateral_bounds = np.vstack((lower, upper))
 
-        # To compute the system matrices for the LTV system, we may initially think to linearize the vehicle's nonlinear kinematics (like sin/cos/tan
-        # steering math) **once** around the current state.
-        # A, B, C = self.compute_linear_model_matrices(initial_state, prev_cmd)
-        # It creates a flat tangent
-        # line and assumes the vehicle physics will behave linearly for the next N steps.
-        # This linear approximation gets more inaccurate as the controller looks at the future
-        # , as the system changes (a lot!) along the trajectory, think sharp turns etc..
-        # You will see the prediction is MUCH less accurate as the horizon grows...
-        #
-        #
-        # In iMPC instead of linearizing once at the start, we make an initial guess of
-        # the entire future trajectory and linearize at *every individual step* along that guessed path.
-        #
-        # After solving the optimization problem, we update the guessed trajectory,
-        # re-linearizing around the new path, we repeat this up to N times.
-        #
-        # Eventually the linear models will converges onto the true, curved, non-linear physics of
-        # the vehicle before a command is ever sent to the actuators.
+    def _initial_guess(
+        self,
+        initial_state: npt.NDArray[np.float64] | list[float],
+        target: npt.NDArray[np.float64],
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
+        if self._previous_trajectory is None or self._previous_command is None:
+            # first call: pretend the vehicle follows the reference perfectly
+            return target, np.zeros((self._control_dim, self.horizon))
+        # Shift the previous plan left by one step, repeating the last element
+        x_guess = np.roll(self._previous_trajectory, -1, axis=1)
+        x_guess[:, -1] = self._previous_trajectory[:, -1]
+        u_guess = np.roll(self._previous_command, -1, axis=1)
+        u_guess[:, -1] = self._previous_command[:, -1]
+        # The previous plan may live in a different frame (e.g. last cycle's ego frame).
+        # The linearization only depends on speed, heading and steering, so it is enough
+        # to rotate the guessed headings so they start from the measured one.
+        x_guess[3, :] += initial_state[3] - x_guess[3, 0]
+        x_guess[:, 0] = initial_state
+        return x_guess, u_guess
 
-        # Form the Initial Guess for the iMPC loop
-        if self._previous_trajectory is not None and self._previous_command is not None:
-            # Shift previous optimal trajectory left by 1 timestep
-            x_guess = np.roll(self._previous_trajectory, -1, axis=1)
-            x_guess[:, -1] = self._previous_trajectory[:, -1]
-            u_guess = np.roll(self._previous_command, -1, axis=1)
-            u_guess[:, -1] = self._previous_command[:, -1]
-        else:
-            # first iteration guess: pretend the vehicle follows the reference perfectly
-            x_guess = target
-            u_guess = np.zeros((self._control_dim, self.control_horizon))
-
-        # The iMPC Optimization Loop
-        for _ in range(max_iter):
-            for k in range(self.control_horizon):
-                x_bar = x_guess[:, k]
-                u_bar = u_guess[:, k]
-
-                A_k, B_k, C_k = self._compute_linear_model_matrices(x_bar, u_bar)
-                self._A_params[k].value = A_k
-                self._B_params[k].value = B_k
-                self._C_params[k].value = C_k
-
-            self._problem.solve(
-                solver=opt.CLARABEL,
-                enforce_dpp=True,
-                warm_start=True,
-                verbose=verbose,
-                canon_backend=opt.SCIPY_CANON_BACKEND,
-                tol_gap_abs=1e-3,  # relax tolerances
-                tol_gap_rel=1e-3,
-                tol_feas=1e-3,
+    def _set_linear_models(
+        self, x_guess: npt.NDArray[np.float64], u_guess: npt.NDArray[np.float64]
+    ) -> None:
+        for k in range(self.horizon):
+            A_k, B_k, C_k = self._compute_linear_model_matrices(
+                x_guess[:, k], u_guess[:, k]
             )
+            self._A_params[k].value = A_k
+            self._B_params[k].value = B_k
+            self._C_params[k].value = C_k
 
-            if self._states.value is None:
-                # the optimiser failed!
-                # In this case you want to initialise a recovery behaviour!
-                # To make this simple here I just decelerate
-                print("MPC failed -> Emergency braking!")
-                emergency_controls = np.zeros((self._control_dim, self.control_horizon))
-                v = initial_state[2]
-                for k in range(self.control_horizon):
-                    a = -self.max_acc if v > 0 else 0.0
-                    emergency_controls[0, k] = a
-                    v = max(0.0, v + a * self.dt)
-                self._previous_command = np.copy(emergency_controls)
-                return None, self._previous_command
-
-            new_x = np.array(self._states.value)
-            new_u = np.array(self._controls.value)
-
-            # If the maximum deviation between the old guess and the new solution is tiny,
-            # the non-linear approximations have converged. Success.
-            if np.max(np.abs(new_x - x_guess)) < tolerance:
-                break
-            # Update the guess for the next iteration
-            x_guess = new_x
-            u_guess = new_u
-
-        # Store the finalized optimal trajectory for the next control cycle
-        self._previous_trajectory = np.copy(new_x)
-        self._previous_command = np.copy(new_u)
-
-        return self._previous_trajectory, self._previous_command
+    def _emergency_brake(
+        self, initial_state: npt.NDArray[np.float64] | list[float]
+    ) -> tuple[None, npt.NDArray[np.float64]]:
+        # The optimiser failed! A real vehicle needs a proper recovery behaviour,
+        # to keep this simple we just decelerate.
+        print("MPC failed -> Emergency braking!")
+        emergency_controls = np.zeros((self._control_dim, self.horizon))
+        v = initial_state[2]
+        for k in range(self.horizon):
+            a = -self.max_acc if v > 0 else 0.0
+            emergency_controls[0, k] = a
+            v = max(0.0, v + a * self.dt)
+        self._previous_command = emergency_controls
+        # The last plan is no longer consistent with these commands: restart from the reference
+        self._previous_trajectory = None
+        return None, np.copy(emergency_controls)
