@@ -112,6 +112,15 @@ class MPC:
         )
 
         self._vehicle_buffer: float = self.width / 2.0 + self._safety_margin
+        track_config = config_data["controller"].get("track", {})
+        self.track_half_width: float = float(track_config.get("half_width") or 0.0)
+        # How far the vehicle center may drift from the centerline and still
+        # keep its body inside the lane. With no lane, use a far-away bound.
+        self.track_inner: float = (
+            max(self.track_half_width - self._vehicle_buffer, 0.0)
+            if self.track_half_width > 0.0
+            else 1000.0
+        )
 
         # CVXPY vars
         self._states: opt.Variable = opt.Variable(
@@ -149,21 +158,20 @@ class MPC:
         self._velocity_reference = opt.Parameter(self.control_horizon + 1)
         self._heading_reference = opt.Parameter(self.control_horizon + 1)
 
-        # Obstacle params (half-plane linearization)
-        self._obstacle_normal_x = opt.Parameter(self.control_horizon, name="obs_nx")
-        self._obstacle_normal_y = opt.Parameter(self.control_horizon, name="obs_ny")
-        self._obstacle_safe_distance = opt.Parameter(
-            self.control_horizon, name="obs_dist"
-        )
+        # Corridor params: allowed cross-track error interval at each step.
+        # Both the lane edges and the obstacles end up in these two vectors.
+        self._lateral_lower = opt.Parameter(self.control_horizon + 1, name="lat_lo")
+        self._lateral_upper = opt.Parameter(self.control_horizon + 1, name="lat_hi")
+        self.lateral_bounds: npt.NDArray[np.float64] | None = None
+
         # In optimization, a "slack" variable is a mathematical fudge factor.
-        # Instead of treating the obstacle as an unyielding concrete wall,
+        # Instead of treating the corridor as an unyielding concrete wall,
         # we treat it as a stiff rubber wall. This variable tracks *how much*
         # we dent the wall if the vehicle is physically forced into it.
-        # This allows in practice to turn the obstacle factor from hard(may cause failures) to soft
-        self._obstacle_slack: opt.Variable = opt.Variable(
-            self.control_horizon, nonneg=True, name="obstacle_slacks"
+        # This allows in practice to turn the constraint from hard(may cause failures) to soft
+        self._corridor_slack: opt.Variable = opt.Variable(
+            self.control_horizon + 1, nonneg=True, name="corridor_slacks"
         )
-
         self._previous_command: npt.NDArray[np.float64] | None = None
         self._previous_trajectory: npt.NDArray[np.float64] | None = None
 
@@ -214,6 +222,57 @@ class MPC:
         )
         return A_lin, B_lin, C_lin
 
+    def _cross_track_error(self, k: int) -> opt.Expression:
+        # XY tracking does NOT make much sense in autonomous driving...
+        # Instead we care how much off to the side we are w.r.t the track
+        #
+        # The standard cross-track and along-track errors are calculated
+        # by projecting position errors onto the track point:
+        # Here is the CTE:
+        #                   + e
+        #                   |
+        #                   n = (-sinθ, cosθ)
+        #                   |
+        #                   * p  (vehicle)
+        #                  /|
+        #                 / |  e = cross-track error
+        #                /  |
+        #   ============*---+---------------->  t = (cosθ, sinθ)
+        #              p_ref
+        #                   |
+        #                   - e
+        #
+        #
+        # So e = n · (p - p_ref)  = -sinθ (x - x_ref) + cosθ (y - y_ref)
+        #   = [-sinθ · x + cosθ · y]   -   [-sinθ · x_ref + cosθ · y_ref]
+        #     ─────────────────────         ─────────────────────────────
+        #     states (decision vars)        _cross_reference[k], a parameter
+        #                                   precomputed once in solve()
+        # where + to the left of the path, - to the right
+        return (
+            -self._sin_reference[k] * self._states[0, k]
+            + self._cos_reference[k] * self._states[1, k]
+            - self._cross_reference[k]
+        )
+
+    def _along_track_error(self, k: int) -> opt.Expression:
+        # Same projection as the CTE, but onto the tangent t instead of n.
+        return (
+            self._cos_reference[k] * self._states[0, k]
+            + self._sin_reference[k] * self._states[1, k]
+            - self._along_reference[k]
+        )
+
+    def _tracking_error(self, k: int) -> opt.Expression:
+        return opt.vstack(
+            [
+                self._along_track_error(k),
+                self._cross_track_error(k),
+                self._states[2, k] - self._velocity_reference[k],
+                self._states[3, k] - self._heading_reference[k],
+            ]
+        )
+
     def _make_mpc_problem(self) -> opt.Problem:
 
         cost = 0
@@ -228,58 +287,7 @@ class MPC:
                 + self._B_params[k] @ self._controls[:, k]
                 + self._C_params[k]
             ]
-            # XY tracking does NOT make much sense in autonomous driving...
-            # Instead we care how much off to the side we are w.r.t the track
-            #
-            # The standard cross-track and along-track errors are calculated by projecting position errors onto the track point
-            # $\theta_{\text{ref}}$:$$e_{\text{along}} = \cos(\theta_{\text{ref}})(x - x_{\text{ref}}) + \sin(\theta_{\text{ref}})(y - y_{\text{ref}})
-            # $e_{\text{cross}} = -\sin(\theta_{\text{ref}})(x - x_{\text{ref}}) + \cos(\theta_{\text{ref}})(y - y_{\text{ref}})$
-            # we expand that and get the following Algebraic problem:
-
-            # Algebraic along-track and cross-track expressions
-            # We will fill the values when the reference is provided, that is why they are params
-            along_track_error = (
-                self._cos_reference[k] * self._states[0, k]
-                + self._sin_reference[k] * self._states[1, k]
-                - self._along_reference[k]
-            )
-            cross_track_error = (
-                -self._sin_reference[k] * self._states[0, k]
-                + self._cos_reference[k] * self._states[1, k]
-                - self._cross_reference[k]
-            )
-            error = opt.vstack(
-                [
-                    along_track_error,
-                    cross_track_error,
-                    self._states[2, k] - self._velocity_reference[k],
-                    self._states[3, k] - self._heading_reference[k],
-                ]
-            )
-            cost += opt.sum_squares(self.q_matrix @ error)
-            # Obstacle half-plane constraint:
-            # obstacle avoidance: (px - pobs)*2 > R  in non-convex :(
-            # this is linearised as : dot(px - pbos, n) > R
-            # where n is a normal pointing from obstacle center toward the reference trajectory.
-            # so the optimiser knows to stay on the same side of the obstacle as the reference
-            #
-            #      Valid Region
-            #            ^
-            #            | n = (nx, ny)
-            #            * p_ref
-            #            |
-            #    --------+---------- Half-Plane
-            #            | R
-            #            * p_obs
-            #
-            # Hard Constraint:  dot(n, p) >= Safe_Distance
-            # Soft Constraint:  dot(n, p) >= Safe_Distance - Slack
-            constraints += [
-                self._obstacle_normal_x[k] * self._states[0, k + 1]
-                + self._obstacle_normal_y[k] * self._states[1, k + 1]
-                >= self._obstacle_safe_distance[k] - self._obstacle_slack[k]
-            ]
-            cost += self._slack_penalty * self._obstacle_slack[k]
+            cost += opt.sum_squares(self.q_matrix @ self._tracking_error(k))
 
             cost += opt.sum_squares(self.r_matrix @ self._controls[:, k])
             if k == 0:
@@ -290,25 +298,35 @@ class MPC:
                 cost += opt.sum_squares(
                     self.rr_matrix @ (self._controls[:, k] - self._controls[:, k - 1])
                 )
-        terminal_along_track_error = (
-            self._cos_reference[-1] * self._states[0, -1]
-            + self._sin_reference[-1] * self._states[1, -1]
-            - self._along_reference[-1]
+
+        cost += opt.sum_squares(
+            self.qf_matrix @ self._tracking_error(self.control_horizon)
         )
-        terminal_cross_track_error = (
-            -self._sin_reference[-1] * self._states[0, -1]
-            + self._cos_reference[-1] * self._states[1, -1]
-            - self._cross_reference[-1]
-        )
-        terminal_error = opt.vstack(
-            [
-                terminal_along_track_error,
-                terminal_cross_track_error,
-                self._states[2, -1] - self._velocity_reference[-1],
-                self._states[3, -1] - self._heading_reference[-1],
+
+        # Corridor constraint (lane edges AND obstacles):
+        # obstacle avoidance |p - p_obs| > R is non-convex :(
+        # Instead, in the path frame an obstacle simply blocks one side of the lane,
+        # so we only need to bound the cross-track error at each step:
+        #
+        #   +e  upper[k]  ------------------------------------  left lane edge
+        #                               ________
+        #                              |        |              lower[k] raised to
+        #   ===== path ================|========|============   obstacle edge + clearance
+        #                              | (obs)  |
+        #   -e  lower[k]  -------------          -----------  right lane edge
+        #
+        #   (obstacle on the right of / on the path -> pass left, otherwise pass right)
+        #
+        # Hard Constraint:  lower[k] <= e_k <= upper[k]
+        # Soft Constraint:  lower[k] - slack[k] <= e_k <= upper[k] + slack[k]
+        # The bounds are computed in solve(). Step 0 is the measured state, so we skip it.
+        for k in range(1, self.control_horizon + 1):
+            cross_track_error = self._cross_track_error(k)
+            constraints += [
+                cross_track_error >= self._lateral_lower[k] - self._corridor_slack[k],
+                cross_track_error <= self._lateral_upper[k] + self._corridor_slack[k],
             ]
-        )
-        cost += opt.sum_squares(self.qf_matrix @ terminal_error)
+        cost += self._slack_penalty * opt.sum(self._corridor_slack)
 
         # initial state
         constraints += [self._states[:, 0] == self._initial_state]
@@ -385,6 +403,42 @@ class MPC:
         self._velocity_reference.value = v_ref
         self._heading_reference.value = theta_ref
 
+        # Corridor bounds on the cross-track error. They only depend on the
+        # reference and the obstacle, not on the linearization guess, so fill them once here.
+        # This is the same idea as track limits in MPCC (Liniger et al.) and the
+        # lateral bounds in Apollo's piecewise-jerk path optimizer.
+        lower = np.full(self.control_horizon + 1, -self.track_inner)
+        upper = np.full(self.control_horizon + 1, self.track_inner)
+        if obstacle is not None:
+            # Predict where the obstacle will be at each step of the horizon
+            t = np.arange(self.control_horizon + 1) * self.dt
+            obs_x = obstacle_x + obstacle_velocity_x * t
+            obs_y = obstacle_y + obstacle_velocity_y * t
+            # Obstacle position in the path frame of each reference point,
+            # s along the path and d to the side (same projection as the CTE)
+            s_obs = cos_values * (obs_x - x_ref) + sin_values * (obs_y - y_ref)
+            d_obs = -sin_values * (obs_x - x_ref) + cos_values * (obs_y - y_ref)
+            # The obstacle is treated as a box in the path frame: conservative but convex.
+            # The bound at step k assumes the vehicle is near reference point k;
+            # the clearance and the slack absorb small along-track lags.
+            clearance = obstacle_radius + self._vehicle_buffer
+            alongside = np.abs(s_obs) < clearance
+            if alongside.any():
+                # Convention: an obstacle on the right of (or exactly on) the path
+                # is passed on the left, otherwise on the right.
+                if d_obs[alongside].mean() <= 0.0:
+                    lower[alongside] = np.maximum(
+                        lower[alongside], d_obs[alongside] + clearance
+                    )
+                else:
+                    upper[alongside] = np.minimum(
+                        upper[alongside], d_obs[alongside] - clearance
+                    )
+
+        self._lateral_lower.value = lower
+        self._lateral_upper.value = upper
+        self.lateral_bounds = np.vstack((lower, upper))
+
         # To compute the system matrices for the LTV system, we may initially think to linearize the vehicle's nonlinear kinematics (like sin/cos/tan
         # steering math) **once** around the current state.
         # A, B, C = self.compute_linear_model_matrices(initial_state, prev_cmd)
@@ -426,44 +480,6 @@ class MPC:
                 self._A_params[k].value = A_k
                 self._B_params[k].value = B_k
                 self._C_params[k].value = C_k
-
-            # Obstacle half-plane params (based on x_guess at step k+1)
-            obstacle_normals_x = np.zeros(self.control_horizon)
-            obstacle_normals_y = np.zeros(self.control_horizon)
-            obstacle_distances = np.zeros(self.control_horizon)
-            for k in range(self.control_horizon):
-                if obstacle is None:
-                    # turn this in something trivial for the optimiser
-                    obstacle_normals_x[k] = 1.0
-                    obstacle_normals_y[k] = 0.0
-                    obstacle_distances[k] = -1000.0
-                else:
-                    # We need a stable point to calculate the normal vector.
-                    # Also we use the current belief of the obstacle moving velocity
-                    # to predict where its position will be at each k of th horizon
-                    t = (k + 1) * self.dt
-                    obs_x_k = obstacle_x + obstacle_velocity_x * t
-                    obs_y_k = obstacle_y + obstacle_velocity_y * t
-
-                    dx = x_ref[k + 1] - obs_x_k
-                    dy = y_ref[k + 1] - obs_y_k
-                    dist = np.hypot(dx, dy)
-                    dist = dist if dist > 1e-5 else 1e-5
-                    # [x,y] components of vector n
-                    normal_x = dx / dist
-                    normal_y = dy / dist
-
-                    obstacle_normals_x[k] = normal_x
-                    obstacle_normals_y[k] = normal_y
-                    obstacle_distances[k] = (
-                        normal_x * obs_x_k + normal_y * obs_y_k + obstacle_radius
-                    )
-
-            self._obstacle_normal_x.value = obstacle_normals_x
-            self._obstacle_normal_y.value = obstacle_normals_y
-            self._obstacle_safe_distance.value = (
-                obstacle_distances + self._vehicle_buffer
-            )
 
             self._problem.solve(
                 solver=opt.CLARABEL,

@@ -29,9 +29,14 @@ controller:
     # Control Rate Cost: Penalizes rapid changes between consecutive control commands.
     input_rate_cost: [10, 10]
 
+  # Lane edges and obstacles are both expressed as a "corridor":
+  # lower/upper bounds on the cross-track error at each step of the horizon.
   obstacle:
     safety_margin: 0.15 # Inflation buffer (m) added around the vehicle for obstacle avoidance.
-    # Soft Constraint Slack Penalty: A massive weight penalizing safety margin violations.
+    # Soft Constraint Slack Penalty: A massive weight penalizing corridor violations.
     # Using a high "slack" value prevents the MPC solver from crashing (infeasible solution) 
     # if an obstacle cannot be avoided perfectly, while heavily forcing the optimizer to choose safety first.
     slack_penalty: 100000
+
+  track:
+    half_width: 0.80    # m from centerline to lane edge. 0 disables the lane edges.
