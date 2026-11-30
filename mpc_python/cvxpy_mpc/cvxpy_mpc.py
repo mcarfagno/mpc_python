@@ -255,16 +255,18 @@ class MPC:
             - self._cross_reference[k]
         )
 
-    def _tracking_error(self, k: int) -> opt.Expression:
+    def _along_track_error(self, k: int) -> opt.Expression:
         # Same projection as the CTE, but onto the tangent t instead of n.
-        along_track_error = (
+        return (
             self._cos_reference[k] * self._states[0, k]
             + self._sin_reference[k] * self._states[1, k]
             - self._along_reference[k]
         )
+
+    def _tracking_error(self, k: int) -> opt.Expression:
         return opt.vstack(
             [
-                along_track_error,
+                self._along_track_error(k),
                 self._cross_track_error(k),
                 self._states[2, k] - self._velocity_reference[k],
                 self._states[3, k] - self._heading_reference[k],
