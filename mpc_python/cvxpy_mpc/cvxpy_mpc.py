@@ -57,8 +57,7 @@ class MPC:
         self.max_d_steer: float = vehicle_config["max_d_steer"]
 
         self.dt: float = prediction_config["timestep"]
-        # N, the number of prediction steps. Textbooks separate the prediction horizon
-        # from the control horizon; here they are equal: one control per prediction step.
+        # N, the number of prediction steps.
         self.horizon: int = int(prediction_config["horizon_time"] / self.dt)
 
         expected_sizes = {
@@ -72,9 +71,7 @@ class MPC:
                 raise ValueError(f"weights.{name} should have {size} elements")
 
         # NOTE: sum_squares(Q^½ e) = e^T Q e, the same cost as quad_form(e, Q).
-        # We use sum_squares because e contains parameter * variable products:
         # CVXPY's DPP rules accept sum_squares of such an expression, but not quad_form.
-        # np.sqrt(np.diag(w)) is a valid Q^½ only because the weights are diagonal and >= 0.
         self.q_matrix = np.sqrt(np.diag(weights_config["state_cost"]))
         self.qf_matrix = np.sqrt(np.diag(weights_config["final_state_cost"]))
         self.r_matrix = np.sqrt(np.diag(weights_config["input_cost"]))
@@ -86,8 +83,7 @@ class MPC:
         )
         track_config = controller_config.get("track", {})
         self.track_half_width: float = float(track_config.get("half_width") or 0.0)
-        # How far the vehicle center may drift from the centerline and still
-        # keep its body inside the lane. With no lane, use a far-away bound.
+        # With no lane, use a far-away bound.
         self.track_inner: float = (
             max(self.track_half_width - self._vehicle_buffer, 0.0)
             if self.track_half_width > 0.0
@@ -131,16 +127,15 @@ class MPC:
         self._heading_reference = opt.Parameter(self.horizon + 1)
 
         # Corridor params: allowed cross-track error interval at each step.
-        # Both the lane edges and the obstacles end up in these two vectors.
         self._lateral_lower = opt.Parameter(self.horizon + 1, name="lat_lo")
         self._lateral_upper = opt.Parameter(self.horizon + 1, name="lat_hi")
+        # Helper variable, for visualization only
         self.lateral_bounds: npt.NDArray[np.float64] | None = None
 
-        # In optimization, a "slack" variable is a mathematical fudge factor.
-        # Instead of treating the corridor as an unyielding concrete wall,
-        # we treat it as a stiff rubber wall. This variable tracks *how much*
-        # we dent the wall if the vehicle is physically forced into it.
-        # This allows in practice to turn the constraint from hard(may cause failures) to soft
+        # In optimization, a "slack" variable is used to convert constraints into equalities
+        # by adding variable that absorbs the overshoot. g(x)≤0 becomes g(x)+s=0 , s≥0 .
+        # This allows in practice to turn the constraint from 
+        # hard (may cause solver failures) to soft(can be slightly overshoot)
         self._corridor_slack: opt.Variable = opt.Variable(
             self.horizon + 1, nonneg=True, name="corridor_slacks"
         )
@@ -277,19 +272,20 @@ class MPC:
                 + self._C_params[k]
             ]
 
-        # Tracking cost. State 0 is the measured state (a constant), so start at k = 1.
+        # Tracking cost.
         for k in range(1, self.horizon):
             cost += opt.sum_squares(self.q_matrix @ self._tracking_error(k))
-        # Terminal cost. There is no terminal constraint/set, so this formulation has no
-        # formal stability guarantee; the terminal weight just helps in practice.
+        
+        # Terminal cost.
         cost += opt.sum_squares(
             self.qf_matrix @ self._tracking_error(self.horizon)
         )
 
-        # Control effort cost
+        # Control effort cost.
         cost += opt.sum_squares(self.r_matrix @ self._controls)
 
-        # Control rate: put the command applied last cycle in front of the plan,
+        # Control rate.
+        # put the command applied last cycle in front of the plan,
         # so the first step is penalized and limited exactly like all the others.
         #   u_ext = [u_last, u_0, u_1, ..., u_{K-1}]   ->   du_k = u_k - u_{k-1}
         u_ext = opt.hstack(
@@ -324,14 +320,14 @@ class MPC:
             ]
         cost += self._slack_penalty * opt.sum(self._corridor_slack)
 
-        # state bounds
+        # State bounds
         constraints += [opt.abs(self._states[2, :]) <= self.max_speed]
 
-        # actuation bounds
+        # Actuation bounds
         constraints += [opt.abs(self._controls[0, :]) <= self.max_acc]
         constraints += [opt.abs(self._controls[1, :]) <= self.max_steer]
 
-        # actuation rate bounds
+        # Actuation rate bounds
         constraints += [opt.abs(du[0, :]) <= self.max_d_acc * self.dt]
         constraints += [opt.abs(du[1, :]) <= self.max_d_steer * self.dt]
 
@@ -367,14 +363,16 @@ class MPC:
 
         # Successive linearization (sequential convex programming):
         # Linearizing the kinematics once around the current state assumes the vehicle
-        # behaves linearly for the whole horizon, which breaks down in sharp turns.
+        # behaves linearly for the whole horizon...
+        # This is absolutely not true the moment the vehicle perform any sharp turn.
+        # 
         # Instead we guess the whole future trajectory, linearize around *each step*
         # of that guess, solve, and repeat around the new solution until it stops changing.
         # Note: convergence is not guaranteed, but it works well when the guess is good.
         #
-        # RTI-style (Real-Time Iteration, Diehl et al.): the guess is last cycle's plan
+        # RTI-style (Real-Time Iteration, Diehl et al.): In this case the guess is last cycle's plan
         # shifted by one step, already close to the new solution, so a single
-        # linearize-and-solve per control step is usually enough. Raise max_iter to compare.
+        # linearize-and-solve per control step is usually enough.
         x_guess, u_guess = self._initial_guess(initial_state, target)
         for _ in range(max_iter):
             self._set_linear_models(x_guess, u_guess)
@@ -401,7 +399,7 @@ class MPC:
             if converged:
                 break
 
-        # Keep the plan: the next call uses it as its initial guess
+        # Keep the plan as next initial guess
         self._previous_trajectory = x_guess
         self._previous_command = u_guess
         return np.copy(x_guess), np.copy(u_guess)
@@ -480,16 +478,14 @@ class MPC:
         target: npt.NDArray[np.float64],
     ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         if self._previous_trajectory is None or self._previous_command is None:
-            # first call: pretend the vehicle follows the reference perfectly
+            # For first ever guess pretend the vehicle follows the reference perfectly
             return target, np.zeros((self._control_dim, self.horizon))
         # Shift the previous plan left by one step, repeating the last element
         x_guess = np.roll(self._previous_trajectory, -1, axis=1)
         x_guess[:, -1] = self._previous_trajectory[:, -1]
         u_guess = np.roll(self._previous_command, -1, axis=1)
         u_guess[:, -1] = self._previous_command[:, -1]
-        # The previous plan may live in a different frame (e.g. last cycle's ego frame).
-        # The linearization only depends on speed, heading and steering, so it is enough
-        # to rotate the guessed headings so they start from the measured one.
+        # Update ego frame.
         x_guess[3, :] += initial_state[3] - x_guess[3, 0]
         x_guess[:, 0] = initial_state
         return x_guess, u_guess
