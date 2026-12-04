@@ -382,10 +382,6 @@ class MPC:
         #   3. solve the QP
         #   4. the solution becomes the new guess, back to 2 until it stops changing
         #
-        # The linear model is only good close to the guess, and nothing here forces the new
-        # solution to stay close (no trust region), so in theory this can oscillate.
-        # In practice it's fine as long as the guess is good... and we have a very good one:
-        #
         # Real-Time Iteration (RTI, Diehl et al.): last cycle's plan shifted by one step is
         # already almost the answer, so ONE linearize-and-solve per control cycle is usually
         # enough. The iterations get spread over time instead of done all at once.
@@ -498,9 +494,7 @@ class MPC:
         x_guess[:, -1] = self._previous_trajectory[:, -1]
         u_guess = np.roll(self._previous_command, -1, axis=1)
         u_guess[:, -1] = self._previous_command[:, -1]
-        # The old plan lives in last cycle's ego frame, but the car has moved since.
-        # The linear model only cares about v, θ and δ (never x, y), so it's enough to
-        # shift the headings so the guess starts from where we are now.
+        # Update ego frame, it's enough to shift the headings
         x_guess[3, :] += initial_state[3] - x_guess[3, 0]
         x_guess[:, 0] = initial_state
         return x_guess, u_guess
