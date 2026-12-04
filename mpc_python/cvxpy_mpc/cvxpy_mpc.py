@@ -113,8 +113,7 @@ class MPC:
             for k in range(self.horizon)
         ]
         self._C_params: list[opt.Parameter] = [
-            opt.Parameter(self._state_dim, name=f"C_{k}")
-            for k in range(self.horizon)
+            opt.Parameter(self._state_dim, name=f"C_{k}") for k in range(self.horizon)
         ]
 
         # Reference params (DPP-compliant placeholders)
@@ -129,13 +128,22 @@ class MPC:
         # Corridor params: allowed cross-track error interval at each step.
         self._lateral_lower = opt.Parameter(self.horizon + 1, name="lat_lo")
         self._lateral_upper = opt.Parameter(self.horizon + 1, name="lat_hi")
-        # Helper variable, for visualization only
+        # Last corridor bounds, kept for visualization only
         self.lateral_bounds: npt.NDArray[np.float64] | None = None
 
-        # In optimization, a "slack" variable is used to convert constraints into equalities
-        # by adding variable that absorbs the overshoot. g(x)≤0 becomes g(x)+s=0 , s≥0 .
-        # This allows in practice to turn the constraint from 
-        # hard (may cause solver failures) to soft(can be slightly overshoot)
+        # Slack variables:
+        # a hard constraint is a promise the solver MUST keep. If an obstacle pops up too close
+        # (or the corridor gets narrower than the car) there is no feasible solution and the
+        # solver just gives up :(
+        # A slack s >= 0 lets the constraint bend instead of break, at a price:
+        #
+        #   hard:  e_k <= upper[k]
+        #   soft:  e_k <= upper[k] + s_k     and we add  rho * s_k  to the cost
+        #
+        # Why rho * s and not rho * s^2? With a quadratic penalty a tiny violation is almost free,
+        # so the solver would ALWAYS cut corners a bit. A linear penalty has a constant price per
+        # meter, so with rho big enough the soft solution is *exactly* the hard one whenever that
+        # exists ("exact penalty"). That's why slack_penalty in mpc.yaml is huge.
         self._corridor_slack: opt.Variable = opt.Variable(
             self.horizon + 1, nonneg=True, name="corridor_slacks"
         )
@@ -259,10 +267,10 @@ class MPC:
         cost = 0
         constraints = []
 
-        # initial state
+        # Initial state
         constraints += [self._states[:, 0] == self._initial_state]
 
-        # Kinematics constrains
+        # Kinematic constraints
         # Note each step uses the LTV matrix for that step
         for k in range(self.horizon):
             constraints += [
@@ -275,11 +283,9 @@ class MPC:
         # Tracking cost.
         for k in range(1, self.horizon):
             cost += opt.sum_squares(self.q_matrix @ self._tracking_error(k))
-        
+
         # Terminal cost.
-        cost += opt.sum_squares(
-            self.qf_matrix @ self._tracking_error(self.horizon)
-        )
+        cost += opt.sum_squares(self.qf_matrix @ self._tracking_error(self.horizon))
 
         # Control effort cost.
         cost += opt.sum_squares(self.r_matrix @ self._controls)
@@ -287,10 +293,12 @@ class MPC:
         # Control rate.
         # put the command applied last cycle in front of the plan,
         # so the first step is penalized and limited exactly like all the others.
-        #   u_ext = [u_last, u_0, u_1, ..., u_{K-1}]   ->   du_k = u_k - u_{k-1}
+        #   u_ext = [u_last, u_0, u_1, ..., u_{N-1}]   ->   du_k = u_k - u_{k-1}
         u_ext = opt.hstack(
-            [opt.reshape(self._last_command, (self._control_dim, 1), order="F"),
-             self._controls]
+            [
+                opt.reshape(self._last_command, (self._control_dim, 1), order="F"),
+                self._controls,
+            ]
         )
         du = opt.diff(u_ext, axis=1)
         cost += opt.sum_squares(self.rr_matrix @ du)
@@ -345,7 +353,7 @@ class MPC:
         """
         Args:
             initial_state: Measured state [x, y, v, heading].
-            target: Reference trajectory (4, K+1) with rows [x, y, v, heading].
+            target: Reference trajectory (4, N+1) with rows [x, y, v, heading].
             verbose: Print solver output.
             max_iter: Maximum number of linearize-and-solve iterations.
             tolerance: Stop iterating when the trajectory changes less than this
@@ -353,7 +361,7 @@ class MPC:
             obstacle: Closest obstacle [x, y, radius, vx, vy], or None.
 
         Returns:
-            Optimal states (4, K+1), or None if the solver failed, and controls (2, K).
+            Optimal states (4, N+1), or None if the solver failed, and controls (2, N).
         """
         assert len(initial_state) == self._state_dim
         assert target.shape == (self._state_dim, self.horizon + 1)
@@ -361,35 +369,40 @@ class MPC:
         self._set_reference(initial_state, target)
         self._set_corridor(target, obstacle)
 
-        # Successive linearization (sequential convex programming):
-        # Linearizing the kinematics once around the current state assumes the vehicle
-        # behaves linearly for the whole horizon...
-        # This is absolutely not true the moment the vehicle perform any sharp turn.
-        # 
-        # Instead we guess the whole future trajectory, linearize around *each step*
-        # of that guess, solve, and repeat around the new solution until it stops changing.
-        # Note: convergence is not guaranteed, but it works well when the guess is good.
+        # Successive linearization (aka sequential convex programming):
+        # the car is non-linear (sin, cos, tan everywhere...) but a QP only speaks linear,
+        # so we have to linearize. The naive way is to do it ONCE around the current state and
+        # pretend the dynamics stay like that for the whole horizon: fine on a straight,
+        # completely wrong a couple of seconds into a sharp turn. The further we look ahead,
+        # the worse the prediction gets.
         #
-        # RTI-style (Real-Time Iteration, Diehl et al.): In this case the guess is last cycle's plan
-        # shifted by one step, already close to the new solution, so a single
-        # linearize-and-solve per control step is usually enough.
+        # Instead:
+        #   1. guess the whole future trajectory (states AND controls)
+        #   2. linearize around *each step* of the guess -> one A_k, B_k, C_k per step (LTV)
+        #   3. solve the QP
+        #   4. the solution becomes the new guess, back to 2 until it stops changing
+        #
+        # The linear model is only good close to the guess, and nothing here forces the new
+        # solution to stay close (no trust region), so in theory this can oscillate.
+        # In practice it's fine as long as the guess is good... and we have a very good one:
+        #
+        # Real-Time Iteration (RTI, Diehl et al.): last cycle's plan shifted by one step is
+        # already almost the answer, so ONE linearize-and-solve per control cycle is usually
+        # enough. The iterations get spread over time instead of done all at once.
+        # Try max_iter=3: you'll get basically the same trajectory, almost 2x slower.
         x_guess, u_guess = self._initial_guess(initial_state, target)
         for _ in range(max_iter):
             self._set_linear_models(x_guess, u_guess)
-            # Clarabel is an interior-point solver: robust, but it can't warm start.
-            # First-order solvers like OSQP can warm start from the previous plan,
-            # which pays off in larger or embedded MPC problems. 
-            # I am using Clarabel as it is the default in cvxpy
             self._problem.solve(
-                solver=opt.CLARABEL,
+                solver=opt.OSQP,
                 enforce_dpp=True,
                 verbose=verbose,
                 canon_backend=opt.SCIPY_CANON_BACKEND,
-                tol_gap_abs=1e-3,
-                tol_gap_rel=1e-3,
-                tol_feas=1e-3,
+                warm_start=True,
+                eps_abs=1e-3,
+                eps_rel=1e-3,
             )
-            if self._states.value is None:
+            if self._problem.status not in (opt.OPTIMAL, opt.OPTIMAL_INACCURATE):
                 return self._emergency_brake(initial_state)
 
             new_x = np.array(self._states.value)
@@ -485,7 +498,9 @@ class MPC:
         x_guess[:, -1] = self._previous_trajectory[:, -1]
         u_guess = np.roll(self._previous_command, -1, axis=1)
         u_guess[:, -1] = self._previous_command[:, -1]
-        # Update ego frame.
+        # The old plan lives in last cycle's ego frame, but the car has moved since.
+        # The linear model only cares about v, θ and δ (never x, y), so it's enough to
+        # shift the headings so the guess starts from where we are now.
         x_guess[3, :] += initial_state[3] - x_guess[3, 0]
         x_guess[:, 0] = initial_state
         return x_guess, u_guess
