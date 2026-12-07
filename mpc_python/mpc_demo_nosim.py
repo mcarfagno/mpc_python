@@ -45,7 +45,7 @@ class MPCSim:
         self.mpc: MPC = MPC(
             "config/mpc.yaml",
         )
-        self.K: int = self.mpc.control_horizon
+        self.K: int = self.mpc.horizon
         self.detected_obs: tuple[float, float, float, float, float] | None = None
 
         # Path from waypoint interpolation
@@ -244,7 +244,7 @@ class MPCSim:
                     self.state,
                     self.path,
                     self.target_speed,
-                    self.mpc.control_horizon * self.mpc.dt,
+                    self.mpc.horizon * self.mpc.dt,
                     self.mpc.dt,
                 )
 

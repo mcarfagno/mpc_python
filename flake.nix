@@ -23,13 +23,13 @@
           matplotlib
           mujoco
           cvxpy
+          osqp
           scipy
           pyyaml
         ];
 
         # dev packages, add extra stuff here
         dev-python-pkgs = ps: with ps; [
-            osqp
             sympy
             jupyterlab
             ipython
